@@ -50,6 +50,8 @@ export interface LiveSession {
   agent: string
   rawState: RawAgentState
   worktreeId: string
+  /** Host that runs the session (`local`, `ssh:…`, `runtime:…`); absent when Orca names none. */
+  hostId?: string
   workspace: string
   repo: string
   paneKey: string

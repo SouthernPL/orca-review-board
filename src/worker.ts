@@ -14,6 +14,7 @@ import type {
 } from './protocol'
 import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
 import { createReviewStore } from './reviewStore'
+import { findSessionWorkspaces, workspaceMatchesId } from './workspaceMatch'
 import {
   buildCards,
   markCardViewed,
@@ -491,14 +492,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       return res.ok ? { ok: true } : { ok: false, message: res.error || '未能打开原助手对话' }
     }
     const listed = await orca.host.call('workspace.list')
-    const normalizeId = (id: string) => id.trim().replace(/^(?:folder|worktree):/, '')
-    const matches = listed.workspaces.filter(w => session.worktreeId
-      ? normalizeId(w.id) === normalizeId(session.worktreeId)
-      : !listed.truncated && Boolean(session.repo && session.workspace) &&
-        w.name === session.workspace && w.project === session.repo)
-    if (matches.length !== 1) return { ok: false, message: '无法唯一确认原工作区，请刷新看板' }
+    const matches = findSessionWorkspaces(listed.workspaces, listed.truncated, session)
     const target = matches[0]
-    const matchesId = (id?: string) => Boolean(id && normalizeId(id) === normalizeId(target.id))
+    const differentHost = (hostId?: string) => Boolean(target?.hostId && hostId && target.hostId !== hostId)
+    const refusal = matches.length !== 1 ? '命中数不为 1'
+      : differentHost(session.hostId) ? '主机不符'
+      // `workspace.open` takes only an id, so it cannot tell these rows apart.
+      : session.worktreeId && listed.workspaces.filter(w => w.id === target.id).length > 1 ? '列表 id 重复'
+      : ''
+    if (refusal) {
+      // Counts and id kinds only: ids can contain paths.
+      const idKind = (id: string) => /^(identity|folder|worktree):/.exec(id.trim())?.[1] ?? (id.includes('::') ? 'path' : id ? 'other' : 'none')
+      const rowKinds = [...new Set(listed.workspaces.map(w => idKind(w.id)))].join(',')
+      orca.log(`工作区匹配失败（${refusal}）：命中 ${matches.length}/${listed.workspaces.length}，截断 ${listed.truncated}，会话 id ${idKind(session.worktreeId)}，列表 id ${rowKinds}`)
+      return { ok: false, message: '无法唯一确认原工作区，请刷新看板' }
+    }
     const uniqueName = !listed.truncated && listed.workspaces.filter(w => w.name === target.name).length === 1
     let lastId = '', lastName = ''
     const verifyWorkspace = async () => {
@@ -506,7 +514,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastId = ctx?.workspaceId?.trim() ?? ''
       lastName = ctx?.displayName ?? ''
       if (ctx) focusedWorkspace = ctx.displayName || null
-      if (lastId) return matchesId(lastId)
+      if (lastId) {
+        if (lastId === target.id.trim()) return true
+        // A path id shared by two hosts does not prove which one is focused.
+        const focused = findSessionWorkspaces(listed.workspaces, listed.truncated, { worktreeId: lastId })
+        return focused.length === 1 && focused[0] === target
+      }
       return Boolean(ctx && uniqueName && lastName === target.name &&
         (!target.branch || !ctx.branch || ctx.branch === target.branch))
     }
@@ -530,7 +543,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const otherWorkspaceTitles: string[] = []
     for (const other of liveSessions) {
       if (other.id === session.id || other.kind !== 'chat') continue
-      const same = matchesId(other.worktreeId) || (!other.worktreeId && other.workspace === session.workspace)
+      const same = (workspaceMatchesId(target, other.worktreeId) && !differentHost(other.hostId)) ||
+        (!other.worktreeId && other.workspace === session.workspace)
       const list = same ? otherTitles : otherWorkspaceTitles
       list.push(other.title.trim())
       if (other.activityTitle) list.push(other.activityTitle.trim())

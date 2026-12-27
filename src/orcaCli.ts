@@ -213,6 +213,7 @@ type RawAgentRow = {
   agent?: string
   state?: string
   worktreeId?: string
+  hostId?: string | null
   workspace?: string
   repo?: string
   paneKey?: string
@@ -1836,6 +1837,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           agent: row.agent || 'agent',
           rawState: normalizeState(row.state),
           worktreeId: row.worktreeId || '',
+          ...(row.hostId ? { hostId: row.hostId } : {}),
           workspace: row.workspace || '未分组工作区',
           repo: row.repo || '',
           paneKey: row.paneKey || '',

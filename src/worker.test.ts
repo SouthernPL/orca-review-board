@@ -1303,3 +1303,393 @@ test('card.detail stops before calling readLatestReply if deactivate runs during
     await worker.deactivate()
   }
 })
+
+// Orca lists a workspace that has an identity key as `identity:<key>`, while a
+// session still carries `<repoId>::<path>`. Every id and path here is made up.
+const identityId = (key: string) => 'identity:wt2:local:' + key
+function identityFixture(path = '/tmp/demo/alpha') {
+  const row = (key: string, projectId: string, rowPath: string, name: string) => ({
+    id: identityId(key), kind: 'worktree', name, project: '示例项目', projectId, path: rowPath, branch: 'main', hostId: 'local'
+  })
+  const target = row('a', 'repo-a', path, '甲区')
+  const workspaces = [
+    row('b', 'repo-a', '/tmp/demo/beta', '乙区'),
+    row('c', 'repo-c', path, '丙区'),
+    target
+  ]
+  const session: LiveSession = {
+    ...testSession('s1'), rawState: 'done', title: '导航改版', lastAssistantMessage: '初版完成，请查看',
+    worktreeId: 'repo-a::' + path, workspace: '甲区', repo: '示例项目'
+  }
+  const peer: LiveSession = { ...session, id: 's2', paneKey: 'p2', title: '其他对话' }
+  const sessions = { list: [session, peer] }
+  const context: { workspaceId?: string; displayName: string; branch: string; terminals: never[] } =
+    { workspaceId: identityId('b'), displayName: '乙区', branch: 'main', terminals: [] }
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.list': { workspaces, truncated: false },
+      'workspace.readContext': () => ({ ...context }),
+      'workspace.open': ({ workspaceId }: { workspaceId: string }) => {
+        const hit = workspaces.find(w => w.id === workspaceId)
+        if (!hit) return { opened: false }
+        Object.assign(context, { workspaceId, displayName: hit.name })
+        return { opened: true }
+      }
+    }
+  })
+  const cli = makeMockCli(sessions)
+  workerModule.__setCliAdapterForTests(cli)
+  return { sessions, session, peer, workspaces, target, context, host, cli }
+}
+
+async function openIdentityCard(f: ReturnType<typeof identityFixture>) {
+  const worker = await mountWorker(workerModule, { host: f.host })
+  try {
+    const before = (await worker.request('board.get', { refresh: true })).cards.find(c => c.id === 's1')
+    const result = await worker.request('card.open', { id: 's1', reviewVersion: before?.reviewVersion })
+    const after = (await worker.request('board.get', { refresh: true })).cards.find(c => c.id === 's1')
+    assert.deepEqual(worker.refusals, [])
+    return { result, before, after, logs: worker.logs }
+  } finally {
+    await worker.deactivate()
+  }
+}
+
+test('identity: a legacy session id opens the matching identity row by its original id and is marked viewed', async () => {
+  for (const path of ['/tmp/demo/alpha', '/tmp/示例 目录/甲 区', '/tmp/demo::nested/alpha']) {
+    const f = identityFixture(path)
+    const { result, before, after } = await openIdentityCard(f)
+    assert.equal(before?.viewed, false)
+    assert.equal(result.ok, true, `${path}: ${result.message}`)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+    assert.equal(after?.bucket, 'review')
+    assert.equal(after?.viewed, true)
+  }
+})
+
+test('identity: focus is confirmed when readContext reports the identity id, the original id or no id', async () => {
+  for (const reported of [identityId('a'), 'repo-a::/tmp/demo/alpha', 'worktree:repo-a::/tmp/demo/alpha', undefined]) {
+    const f = identityFixture()
+    f.host.respond('workspace.readContext', {
+      ...(reported ? { workspaceId: reported } : {}), displayName: '甲区', branch: 'main', terminals: []
+    })
+    const { result, after } = await openIdentityCard(f)
+    assert.equal(result.ok, true, `${reported}: ${result.message}`)
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+    assert.equal(after?.viewed, true)
+  }
+})
+
+test('identity: focus landing in another workspace neither clicks nor marks the card viewed', async () => {
+  // Same name but another id, same repo with another path, same path in another repo, and no id with another name.
+  for (const wrong of [
+    { workspaceId: identityId('b'), displayName: '甲区' },
+    { workspaceId: 'repo-a::/tmp/demo/beta', displayName: '甲区' },
+    { workspaceId: 'repo-c::/tmp/demo/alpha', displayName: '甲区' },
+    { displayName: '乙区' }
+  ]) {
+    const f = identityFixture()
+    f.host.respond('workspace.readContext', { ...wrong, branch: 'main', terminals: [] })
+    const { result, after } = await openIdentityCard(f)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+    assert.equal(result.ok, false)
+    assert.ok(result.message?.includes('未能确认已进入原工作区'), result.message)
+    assert.deepEqual(f.cli.focusedTabs, [])
+    assert.deepEqual(f.cli.focused, [])
+    assert.equal(after?.bucket, 'review')
+    assert.equal(after?.viewed, false)
+  }
+})
+
+test('identity: focus moving away during the click is reported and never marks the card viewed', async () => {
+  const f = identityFixture()
+  const focus = f.cli.focusNativeChatTab
+  f.cli.focusNativeChatTab = async (title, options) => {
+    const res = await focus(title, options)
+    Object.assign(f.context, { workspaceId: identityId('b'), displayName: '乙区' })
+    return res
+  }
+  const { result, after } = await openIdentityCard(f)
+  assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+  assert.equal(result.ok, false)
+  assert.ok(result.message?.includes('当前工作区已变化'), result.message)
+  assert.equal(after?.viewed, false)
+})
+
+test('identity: a duplicate title in the same workspace refuses to click', async () => {
+  for (const worktreeId of ['repo-a::/tmp/demo/alpha', 'worktree:repo-a::/tmp/demo/alpha', identityId('a')]) {
+    const f = identityFixture()
+    f.peer.title = f.session.title
+    f.peer.worktreeId = worktreeId
+    const { result, after } = await openIdentityCard(f)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+    assert.equal(result.ok, false)
+    assert.ok(result.message?.includes('未能自动定位'), result.message)
+    assert.deepEqual(f.cli.focusedTabs, [], worktreeId)
+    assert.equal(after?.viewed, false)
+  }
+})
+
+test('identity: a duplicate title in another workspace does not block the click', async () => {
+  for (const worktreeId of ['repo-a::/tmp/demo/beta', 'repo-c::/tmp/demo/alpha']) {
+    const f = identityFixture()
+    f.peer.title = f.session.title
+    f.peer.worktreeId = worktreeId
+    const { result } = await openIdentityCard(f)
+    assert.equal(result.ok, true, `${worktreeId}: ${result.message}`)
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+    assert.deepEqual(f.cli.focusedTabOptions[0]?.otherTitles, [])
+    assert.deepEqual(f.cli.focusedTabOptions[0]?.otherWorkspaceTitles, ['导航改版'])
+  }
+})
+
+test('identity: a terminal session opens through focusSession only after its workspace is confirmed', async () => {
+  const f = identityFixture()
+  f.session.kind = 'terminal'
+  const { result } = await openIdentityCard(f)
+  assert.equal(result.ok, true, result.message)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+  assert.deepEqual(f.cli.focused, ['s1'])
+  assert.deepEqual(f.cli.focusedTabs, [])
+})
+
+test('identity: a Bot session never lists or opens workspaces', async () => {
+  const f = identityFixture()
+  f.session.botName = 'demo-bot'
+  const { result } = await openIdentityCard(f)
+  assert.equal(result.ok, true)
+  assert.deepEqual(f.cli.focusedBots, [{ botName: 'demo-bot', sessionId: 's1' }])
+  assert.equal(f.host.callsOf('workspace.list').length, 0)
+  assert.equal(f.host.callsOf('workspace.open').length, 0)
+})
+
+test('identity: a truncated listing opens an id hit and refuses when only the names match', async () => {
+  const hit = identityFixture()
+  hit.host.respond('workspace.list', { workspaces: hit.workspaces, truncated: true })
+  const opened = await openIdentityCard(hit)
+  assert.equal(opened.result.ok, true, opened.result.message)
+  assert.deepEqual(hit.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+
+  const legacy = identityFixture()
+  legacy.target.id = legacy.session.worktreeId
+  legacy.host.respond('workspace.list', { workspaces: legacy.workspaces, truncated: true })
+  assert.equal((await openIdentityCard(legacy)).result.ok, true)
+  assert.deepEqual(legacy.host.callsOf('workspace.open'), [{ workspaceId: legacy.session.worktreeId }])
+
+  const miss = identityFixture()
+  miss.session.worktreeId = 'repo-a::/tmp/demo/gone'
+  miss.host.respond('workspace.list', { workspaces: miss.workspaces, truncated: true })
+  const refused = await openIdentityCard(miss)
+  assert.equal(refused.result.ok, false)
+  assert.equal(miss.host.callsOf('workspace.open').length, 0)
+  assert.deepEqual(miss.cli.focusedTabs, [])
+  assert.equal(refused.after?.viewed, false)
+})
+
+test('identity: hosts sharing one id, and rows without projectId or path, are refused without switching', async () => {
+  const twins = identityFixture()
+  twins.host.respond('workspace.list', {
+    workspaces: [twins.target, { ...twins.target, id: identityId('remote'), hostId: 'ssh-1' }], truncated: false
+  })
+  const partial = identityFixture()
+  const { projectId: _projectId, ...noProject } = partial.target
+  partial.host.respond('workspace.list', { workspaces: [noProject, { ...partial.target, projectId: null }], truncated: false })
+  for (const f of [twins, partial]) {
+    // Each fixture installs its own adapter; restore the one being exercised.
+    workerModule.__setCliAdapterForTests(f.cli)
+    const { result, after } = await openIdentityCard(f)
+    assert.equal(result.ok, false)
+    assert.equal(f.host.callsOf('workspace.open').length, 0)
+    assert.deepEqual(f.cli.focusedTabs, [])
+    assert.equal(after?.viewed, false)
+  }
+})
+
+const REMOTE = 'ssh:demo'
+const LEGACY_ID = 'repo-a::/tmp/demo/alpha'
+
+function assertRefusedBeforeOpen(
+  f: ReturnType<typeof identityFixture>, { result, after }: Awaited<ReturnType<typeof openIdentityCard>>, label: string
+) {
+  assert.equal(result.ok, false, label)
+  assert.ok(result.message?.includes('无法唯一确认原工作区'), `${label}: ${result.message}`)
+  assert.equal(f.host.callsOf('workspace.open').length, 0, label)
+  assert.deepEqual(f.cli.focusedTabs, [], label)
+  assert.deepEqual(f.cli.focused, [], label)
+  assert.equal(after?.bucket, 'review', label)
+  assert.equal(after?.viewed, false, label)
+}
+
+test('host: a session is never opened through the only listed row when that row is on another host', async () => {
+  for (const id of [identityId('a'), LEGACY_ID]) {
+    for (const truncated of [false, true]) {
+      for (const peerTitle of ['导航改版', '其他对话']) {
+        const f = identityFixture()
+        f.target.id = id
+        f.session.hostId = REMOTE
+        Object.assign(f.peer, { hostId: 'local', title: peerTitle })
+        f.host.respond('workspace.list', { workspaces: f.workspaces, truncated })
+        assertRefusedBeforeOpen(f, await openIdentityCard(f), `${id} ${truncated} ${peerTitle}`)
+      }
+    }
+  }
+})
+
+test('host: terminal sessions and name-only matches also refuse a row on another host', async () => {
+  for (const over of [{ kind: 'terminal' as const }, { worktreeId: '' }]) {
+    const f = identityFixture()
+    Object.assign(f.session, { hostId: REMOTE, ...over })
+    assertRefusedBeforeOpen(f, await openIdentityCard(f), JSON.stringify(over))
+  }
+})
+
+test('host: identity rows for one path on two hosts open the row on the session host', async () => {
+  for (const [hostId, otherHost, expected] of [['local', REMOTE, 'a'], [REMOTE, 'local', 'remote']]) {
+    const f = identityFixture()
+    f.workspaces.push({ ...f.target, id: identityId('remote'), hostId: REMOTE })
+    f.host.respond('workspace.list', { workspaces: f.workspaces, truncated: false })
+    f.session.hostId = hostId
+    // The same title on the other host is a different workspace, so it must not block the click.
+    Object.assign(f.peer, { hostId: otherHost, title: f.session.title })
+    const { result, after } = await openIdentityCard(f)
+    assert.equal(result.ok, true, `${hostId}: ${result.message}`)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId(expected) }])
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+    assert.deepEqual(f.cli.focusedTabOptions[0]?.otherTitles, [])
+    assert.deepEqual(f.cli.focusedTabOptions[0]?.otherWorkspaceTitles, ['导航改版'])
+    assert.equal(after?.viewed, true)
+  }
+})
+
+test('host: two rows with exactly the same id are refused before switching, even when the host picks one', async () => {
+  for (const id of [LEGACY_ID, identityId('a')]) {
+    for (const hostId of ['local', REMOTE, undefined]) {
+      const f = identityFixture()
+      f.target.id = id
+      f.workspaces.push({ ...f.target, hostId: REMOTE })
+      f.host.respond('workspace.list', { workspaces: f.workspaces, truncated: false })
+      if (hostId) f.session.hostId = hostId
+      assertRefusedBeforeOpen(f, await openIdentityCard(f), `${id} ${hostId}`)
+    }
+  }
+})
+
+test('host: a same-title session on the same or an unnamed host refuses to click', async () => {
+  for (const [sessionHost, peerHost, targetHost] of [
+    ['local', 'local', 'local'],
+    ['local', undefined, 'local'],
+    [undefined, 'local', 'local'],
+    // Without a host on the opened row there is no proof that the peer is elsewhere.
+    [REMOTE, 'local', null]
+  ]) {
+    const f = identityFixture()
+    f.host.respond('workspace.list', {
+      workspaces: f.workspaces.map(w => w === f.target ? { ...w, hostId: targetHost ?? null } : w), truncated: false
+    })
+    if (sessionHost) f.session.hostId = sessionHost
+    f.peer.title = f.session.title
+    if (peerHost) f.peer.hostId = peerHost
+    const { result, after } = await openIdentityCard(f)
+    const label = JSON.stringify([sessionHost, peerHost, targetHost])
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }], label)
+    assert.equal(result.ok, false, label)
+    assert.ok(result.message?.includes('未能自动定位'), `${label}: ${result.message}`)
+    assert.deepEqual(f.cli.focusedTabs, [], label)
+    assert.equal(after?.viewed, false, label)
+  }
+})
+
+test('host: same-title peers are compared with the opened row, not with a session that names no host', async () => {
+  const f = identityFixture()
+  Object.assign(f.peer, { title: f.session.title, hostId: REMOTE })
+  const { result } = await openIdentityCard(f)
+  assert.equal(result.ok, true, result.message)
+  assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+  assert.deepEqual(f.cli.focusedTabOptions[0]?.otherWorkspaceTitles, ['导航改版'])
+})
+
+test('host: a row or session that names no host does not block opening', async () => {
+  for (const [sessionHost, targetHost] of [['local', null], [REMOTE, null], [undefined, 'local'], [undefined, null]]) {
+    const f = identityFixture()
+    f.host.respond('workspace.list', {
+      workspaces: [{ ...f.target, hostId: targetHost }], truncated: false
+    })
+    if (sessionHost) f.session.hostId = sessionHost
+    const { result, after } = await openIdentityCard(f)
+    const label = JSON.stringify([sessionHost, targetHost])
+    assert.equal(result.ok, true, `${label}: ${result.message}`)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }], label)
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'], label)
+    assert.equal(after?.viewed, true, label)
+  }
+})
+
+test('host: a session without a worktreeId keeps matching by repo and workspace name', async () => {
+  const f = identityFixture()
+  Object.assign(f.session, { worktreeId: '', hostId: 'local' })
+  const { result, after } = await openIdentityCard(f)
+  assert.equal(result.ok, true, result.message)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+  assert.equal(after?.viewed, true)
+
+  // The same-id refusal is only for sessions that carry a worktreeId.
+  const repeated = identityFixture()
+  repeated.session.worktreeId = ''
+  repeated.host.respond('workspace.list', {
+    workspaces: [repeated.target, { ...repeated.target, name: '另一台', hostId: REMOTE }], truncated: false
+  })
+  await openIdentityCard(repeated)
+  assert.deepEqual(repeated.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+
+  const truncated = identityFixture()
+  truncated.session.worktreeId = ''
+  truncated.host.respond('workspace.list', { workspaces: truncated.workspaces, truncated: true })
+  assertRefusedBeforeOpen(truncated, await openIdentityCard(truncated), 'truncated')
+
+  const twice = identityFixture()
+  twice.session.worktreeId = ''
+  twice.host.respond('workspace.list', {
+    workspaces: [twice.target, { ...twice.target, id: identityId('d'), path: '/tmp/demo/delta' }], truncated: false
+  })
+  assertRefusedBeforeOpen(twice, await openIdentityCard(twice), 'same name twice')
+})
+
+test('host: a focused id that fits rows on two hosts does not confirm the switch', async () => {
+  const f = identityFixture()
+  f.session.hostId = 'local'
+  f.host.respond('workspace.list', {
+    workspaces: [f.target, { ...f.target, id: identityId('remote'), hostId: REMOTE }], truncated: false
+  })
+  f.host.respond('workspace.readContext', { workspaceId: LEGACY_ID, displayName: '甲区', branch: 'main', terminals: [] })
+  const { result, after } = await openIdentityCard(f)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+  assert.equal(result.ok, false)
+  assert.ok(result.message?.includes('未能确认已进入原工作区'), result.message)
+  assert.deepEqual(f.cli.focusedTabs, [])
+  assert.equal(after?.viewed, false)
+})
+
+test('host: every refusal before switching is logged without ids, paths, names or titles', async () => {
+  const cases: Record<string, (f: ReturnType<typeof identityFixture>) => void> = {
+    'no match': f => { f.session.worktreeId = 'repo-a::/tmp/demo/gone' },
+    'identity session id': f => { f.session.worktreeId = identityId('gone') },
+    'other host': f => { f.session.hostId = REMOTE },
+    'same id twice': f => {
+      f.session.hostId = 'local'
+      f.host.respond('workspace.list', { workspaces: [f.target, { ...f.target, hostId: REMOTE }], truncated: false })
+    }
+  }
+  for (const [label, arrange] of Object.entries(cases)) {
+    const f = identityFixture()
+    arrange(f)
+    const outcome = await openIdentityCard(f)
+    assertRefusedBeforeOpen(f, outcome, label)
+    assert.ok(outcome.logs.some(line => line.includes('匹配失败')), label + ' is not logged')
+    const text = outcome.logs.join('\n')
+    for (const secret of ['repo-a', '/tmp', 'alpha', 'gone', 'wt2:', 's1', REMOTE, '甲区', '示例项目', '导航改版', '其他对话']) {
+      assert.ok(!text.includes(secret), `${label} leaks ${secret}: ${text}`)
+    }
+  }
+})
