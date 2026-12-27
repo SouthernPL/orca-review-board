@@ -1,6 +1,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { JsonValue } from 'orca/worker'
 import type { BoardSnapshot, LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import { applyWorktreeHierarchy, type FocusNativeChatOptions, type OrcaCliAdapter } from './orcaCli'
 import { createReviewStore } from './reviewStore'
 import * as workerModule from './worker'
 
@@ -1691,5 +1692,133 @@ test('host: every refusal before switching is logged without ids, paths, names o
     for (const secret of ['repo-a', '/tmp', 'alpha', 'gone', 'wt2:', 's1', REMOTE, '甲区', '示例项目', '导航改版', '其他对话']) {
       assert.ok(!text.includes(secret), `${label} leaks ${secret}: ${text}`)
     }
+  }
+})
+
+// A Bot's `worker-start --worktree new-child` worker sits in a project worktree whose ps row also
+// carries `bot`. Sessions go through the real hierarchy so the mark and the click are tested together.
+function botWorkerFixture(repo = '示例项目') {
+  const f = identityFixture()
+  const list = f.cli.listSessions
+  f.cli.listSessions = async () => applyWorktreeHierarchy(await list(), [
+    { repo, bot: '演示助手', displayName: '甲区', agents: [{ orcaSessionId: 's1', paneKey: 'p', state: 'done' }] }
+  ])
+  return f
+}
+
+test('bot worker: a chat or terminal in a Bot-managed project worktree opens its workspace, not a Bot chat', async () => {
+  for (const kind of ['chat', 'terminal'] as const) {
+    for (const [sessionId, rowId] of [
+      [LEGACY_ID, identityId('a')], [identityId('a'), identityId('a')], ['worktree:' + LEGACY_ID, LEGACY_ID]
+    ]) {
+      const f = botWorkerFixture()
+      f.session.kind = kind
+      f.session.worktreeId = sessionId
+      f.target.id = rowId
+      const { result, before, after } = await openIdentityCard(f)
+      const label = `${kind} ${sessionId}`
+      assert.equal(result.ok, true, `${label}: ${result.message}`)
+      assert.deepEqual(f.cli.focusedBots, [], label)
+      assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: rowId }], label)
+      assert.deepEqual(f.cli.focusedTabs, kind === 'chat' ? ['导航改版'] : [], label)
+      assert.deepEqual(f.cli.focused, kind === 'terminal' ? ['s1'] : [], label)
+      assert.equal(before?.viewed, false, label)
+      assert.equal(after?.viewed, true, label)
+      assert.equal(after?.reviewVersion, before?.reviewVersion, label)
+    }
+  }
+})
+
+test('bot worker: a chat in the Bot home still opens through focusBotChat without listing workspaces', async () => {
+  const f = botWorkerFixture('Bots')
+  const { result, after } = await openIdentityCard(f)
+  assert.equal(result.ok, true, result.message)
+  assert.deepEqual(f.cli.focusedBots, [{ botName: '演示助手', sessionId: 's1' }])
+  assert.equal(f.host.callsOf('workspace.list').length, 0)
+  assert.equal(f.host.callsOf('workspace.open').length, 0)
+  assert.deepEqual(f.cli.focusedTabs, [])
+  assert.equal(after?.viewed, true)
+})
+
+test('bot worker: every refused or failed open leaves the card unviewed and never falls back to a Bot chat', async () => {
+  const cases: [string, string, number, (f: ReturnType<typeof identityFixture>) => void][] = [
+    ['same title in the workspace', '未能自动定位', 1, f => { f.peer.title = f.session.title }],
+    ['workspace not listed', '无法唯一确认原工作区', 0, f => { f.session.worktreeId = 'repo-a::/tmp/demo/gone' }],
+    ['other host', '无法唯一确认原工作区', 0, f => { f.session.hostId = REMOTE }],
+    ['focus elsewhere', '未能确认已进入原工作区', 1, f => {
+      f.host.respond('workspace.readContext', { workspaceId: identityId('b'), displayName: '乙区', branch: 'main', terminals: [] })
+    }],
+    ['tab not found', '未能自动定位', 1, f => { f.cli.focusNativeChatTab = async () => ({ ok: false }) }],
+    ['terminal not found', '未能定位原终端', 1, f => {
+      f.session.kind = 'terminal'
+      f.cli.focusSession = async () => ({ ok: false, message: '未能定位原终端' })
+    }]
+  ]
+  for (const [label, message, opens, arrange] of cases) {
+    const f = botWorkerFixture()
+    arrange(f)
+    const { result, after } = await openIdentityCard(f)
+    assert.equal(result.ok, false, label)
+    assert.ok(result.message?.includes(message), `${label}: ${result.message}`)
+    assert.equal(f.host.callsOf('workspace.open').length, opens, label)
+    assert.deepEqual(f.cli.focusedBots, [], label)
+    assert.deepEqual(f.cli.focusedTabs, [], label)
+    assert.equal(after?.bucket, 'review', label)
+    assert.equal(after?.viewed, false, label)
+  }
+})
+
+test('bot worker: a child link opens the worker in its workspace and marks nothing viewed', async () => {
+  const f = botWorkerFixture()
+  // A dispatched worker is reviewed by its coordinator, so it is a link on that card, not a card of its own.
+  Object.assign(f.session, { rawState: 'working', hasLiveParent: true, turnReviewOwner: 'agent' })
+  Object.assign(f.peer, { rawState: 'working', worktreeId: 'repo-a::/tmp/demo/beta', workspace: '乙区' })
+  const list = f.cli.listSessions
+  f.cli.listSessions = async () => (await list()).map(s =>
+    s.id === 's2' ? { ...s, activeChildIds: ['s1'], activeChildCount: 1 } : s)
+  const worker = await mountWorker(workerModule, { host: f.host })
+  try {
+    const board = await worker.request('board.get', { refresh: true })
+    assert.deepEqual(board.cards.find(c => c.id === 's2')?.activeChildren?.map(c => c.id), ['s1'])
+    const stored = JSON.stringify(board.cards.map(c => [c.id, c.viewed]))
+    const result = await worker.request('card.open', { id: 's1', parentId: 's2' })
+    assert.equal(result.ok, true, result.message)
+    assert.deepEqual(f.cli.focusedBots, [])
+    assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: identityId('a') }])
+    assert.deepEqual(f.cli.focusedTabs, ['导航改版'])
+    const after = await worker.request('board.get', { refresh: true })
+    assert.equal(JSON.stringify(after.cards.map(c => [c.id, c.viewed])), stored)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('bot worker: replies and details still work, and the mark reaches neither storage nor any RPC payload', async () => {
+  const f = botWorkerFixture()
+  const worker = await mountWorker(workerModule, { host: f.host })
+  try {
+    const payloads: unknown[] = [await worker.request('board.get', { refresh: true })]
+    payloads.push(await worker.request('card.open', { id: 's1' }))
+    const detail = await worker.request('card.getDetail', { id: 's1' })
+    assert.deepEqual(detail, { ok: true, text: '初版完成，请查看' })
+    const replied = await worker.request('card.reply', { id: 's1', text: '再短一点' })
+    assert.equal(replied.ok, true)
+    assert.equal(replied.snapshot?.cards.find(c => c.id === 's1')?.bucket, 'working')
+    assert.deepEqual(f.cli.sentReplies, [{ id: 's1', text: '再短一点' }])
+    payloads.push(detail, replied, ...worker.posts.map(p => p.payload))
+    assert.ok(worker.posts.length > 0)
+    for (const payload of payloads) {
+      assertStrictJsonValue(payload)
+      assert.ok(!JSON.stringify(payload).includes('inBotManagedWorktree'))
+    }
+    // Stored data is compressed, so read it back through the real store.
+    const storage = f.host.data().storage
+    const { loadStore } = createReviewStore({ get: async key => (storage[key] ?? null) as JsonValue, set: async () => {} })
+    const saved = await loadStore()
+    assert.ok(saved.records.s1)
+    assert.ok(!JSON.stringify(saved).includes('inBotManagedWorktree'))
+  } finally {
+    await worker.deactivate()
   }
 })

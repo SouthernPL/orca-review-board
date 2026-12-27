@@ -342,6 +342,65 @@ describe('review state machine', () => {
     assert.deepEqual(findChatElementInTree(botTabTree, '日常统筹主聊天'), { index: 746, via: 'tab' })
   })
 
+  test('applyWorktreeHierarchy marks only sessions in project worktrees that a Bot manages', () => {
+    const cases: [string, { repo?: string | null; bot?: string | null }, string | undefined, boolean][] = [
+      ['Bot home', { repo: 'Bots', bot: '演示助手' }, '演示助手', false],
+      ['Bot home without a bot field', { repo: 'Bots' }, '甲区', false],
+      ['project worktree managed by a Bot', { repo: '示例项目', bot: '演示助手' }, '演示助手', true],
+      ['bot without repo', { bot: '演示助手' }, '演示助手', false],
+      ['bot with a null repo', { repo: null, bot: '演示助手' }, '演示助手', false],
+      ['bot with an empty repo', { repo: '', bot: '演示助手' }, '演示助手', false],
+      ['ordinary worktree', { repo: '示例项目' }, undefined, false],
+      ['blank bot', { repo: '示例项目', bot: '  ' }, undefined, false]
+    ]
+    // The row names the session by pane key, by session id (bare or prefixed), or by both.
+    const links: [string, string, { paneKey?: string; orcaSessionId?: string }][] = [
+      ['pane key', 'pane-1', { paneKey: 'pane-1' }],
+      ['session id', '', { orcaSessionId: 'sess-1' }],
+      ['prefixed session id', '', { orcaSessionId: 'orca_session_id:sess-1' }],
+      ['session id with a pane the row lacks', 'pane-1', { orcaSessionId: 'sess-1' }],
+      ['pane learned from the row', '', { orcaSessionId: 'sess-1', paneKey: 'pane-1' }],
+      ['both', 'pane-1', { orcaSessionId: 'sess-1', paneKey: 'pane-1' }]
+    ]
+    for (const [name, worktree, botName, marked] of cases) {
+      for (const [link, paneKey, agent] of links) {
+        // `orca agent list` may name no repo at all, so the mark must come from the worktree row.
+        const [s] = applyWorktreeHierarchy([session({ paneKey, repo: '' })],
+          [{ ...worktree, displayName: '甲区', agents: [{ ...agent, state: 'done' }] }], [], 1000)
+        const label = `${name}, ${link}`
+        assert.equal(s.botName, botName, label)
+        assert.equal(Object.hasOwn(s, 'inBotManagedWorktree'), marked, label)
+        if (marked) assert.equal(s.inBotManagedWorktree, true, label)
+      }
+    }
+  })
+
+  test('applyWorktreeHierarchy keeps a Bot chat unmarked next to a worker the same Bot manages', () => {
+    const home = { repo: 'Bots', bot: '演示助手', displayName: '演示助手',
+      agents: [{ orcaSessionId: 'chat-1', paneKey: 'pane-chat', state: 'done' }] }
+    const project = { repo: '示例项目', bot: '演示助手', displayName: '甲区',
+      agents: [{ orcaSessionId: 'work-1', paneKey: 'pane-work', state: 'done' }] }
+    const rows = [
+      session({ id: 'chat-1', paneKey: 'pane-chat', repo: '' }), session({ id: 'work-1', paneKey: 'pane-work', repo: '示例项目' }),
+      session({ id: 'unlisted', paneKey: 'pane-x', repo: 'Bots', workspace: '演示助手' })
+    ]
+    for (const worktrees of [[home, project], [project, home]]) {
+      const out = applyWorktreeHierarchy(rows, worktrees, [], 1000)
+      assert.deepEqual(out.map(s => s.botName), ['演示助手', '演示助手', '演示助手'])
+      assert.deepEqual(out.map(s => Object.hasOwn(s, 'inBotManagedWorktree')), [false, true, false])
+    }
+    // Without a `bot` on the row nothing says the worktree is Bot-managed, so a Bot chat keeps its own route.
+    const ordinary = { ...project, bot: null, agents: [{ orcaSessionId: 'unlisted', paneKey: 'pane-x', state: 'done' }] }
+    const [plain] = applyWorktreeHierarchy([rows[2]], [ordinary], [], 1000)
+    assert.equal(plain.botName, '演示助手')
+    assert.equal(Object.hasOwn(plain, 'inBotManagedWorktree'), false)
+    // The pane decides the Bot name, so it also decides the mark when a stale id row disagrees.
+    const stale = { ...project, agents: [{ orcaSessionId: 'chat-1', state: 'done' }] }
+    for (const worktrees of [[home, stale], [stale, home]]) {
+      assert.equal(Object.hasOwn(applyWorktreeHierarchy([rows[0]], worktrees, [], 1000)[0], 'inBotManagedWorktree'), false)
+    }
+  })
+
   test('parseInterAgentPrompt extracts sender session id, bot name, and mail type', () => {
     const statusEnv =
       '──── From: ORCA_SESSION_ID:11111111-1111-4111-8111-111111111111 (orca_session_id:11111111-1111-4111-8111-111111111111) (status) ──── Subject: Re: test'
