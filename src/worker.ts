@@ -487,7 +487,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function openExactSession(session: LiveSession, childLink = false): Promise<ActionResult> {
-    if (session.botName) {
+    if (session.botName && !session.inBotManagedWorktree) {
       const res = await cli.focusBotChat(session.botName, session.id)
       return res.ok ? { ok: true } : { ok: false, message: res.error || '未能打开原助手对话' }
     }

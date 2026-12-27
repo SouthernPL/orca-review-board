@@ -76,6 +76,8 @@ export interface LiveSession {
   turnHasDispatchId?: boolean
   /** Bot name when this session belongs to an Orca Bot (from worktree ps `bot` / `repo === 'Bots'`). */
   botName?: string
+  /** The Bot only manages this session's project worktree, so it is not one of the Bot's own chats. */
+  inBotManagedWorktree?: boolean
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
   /** Current delivered input, attributed using local host receipts (explicitly includes `unverified`). */

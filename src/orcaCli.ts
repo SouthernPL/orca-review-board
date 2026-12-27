@@ -739,17 +739,23 @@ export function applyWorktreeHierarchy(
   const psBySessionId = new Map<string, RawPsAgent>()
   const botByPane = new Map<string, string>()
   const botBySessionId = new Map<string, string>()
+  const botManagedPanes = new Set<string>()
+  const botManagedSessionIds = new Set<string>()
 
   for (const w of worktrees) {
     const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
+    // `bot` also marks project worktrees a Bot created for its workers; only the `Bots` repo holds its chats.
+    const botManaged = Boolean(worktreeBot && w.repo && w.repo !== 'Bots')
     for (const a of w.agents ?? []) {
       if (a.paneKey) {
         psByPane.set(a.paneKey, a)
+        if (botManaged) botManagedPanes.add(a.paneKey)
         if (worktreeBot) botByPane.set(a.paneKey, worktreeBot)
       }
       const aid = bareSessionId(a.orcaSessionId)
       if (aid) {
         psBySessionId.set(aid, a)
+        if (botManaged) botManagedSessionIds.add(aid)
         if (worktreeBot) botBySessionId.set(aid, worktreeBot)
       }
     }
@@ -1662,6 +1668,8 @@ export function applyWorktreeHierarchy(
         ? { isAgentLaunchedDelegation: true, delegatedLaunchTargetSessionId: launchTarget.id }
         : {}),
       ...(botName ? { botName } : {}),
+      ...(botName && (paneKey && botByPane.has(paneKey) ? botManagedPanes.has(paneKey) : botManagedSessionIds.has(sid))
+        ? { inBotManagedWorktree: true } : {}),
       ...(activityTitle ? { activityTitle } : {}),
       ...(prompt ? { prompt } : {}),
       ...(stateStartedAt ? { stateStartedAt } : {}),
